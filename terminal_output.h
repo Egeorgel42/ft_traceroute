@@ -27,7 +27,7 @@ Options:\n\
 #define INVALID_OPTION		PROGRAM_NAME "invalid option -- '%c'\n" HELP_MESSAGE
 #define INVALID_STR_OPTION	PROGRAM_NAME "invalid option -- '%s'\n" HELP_MESSAGE
 #define OPTION_REQ_ARG		PROGRAM_NAME "option requires an argument -- '%s'\n" HELP_MESSAGE
-#define PACKET_TOO_SHORT    PROGRAM_NAME "packet too short (%ld bytes) from %s\n"
+#define INCOMPLETE_UDP_ERR  PROGRAM_NAME "ft_traceroute: sendto: incomplete UDP datagram\n"
 #define MALFORMED_PACKET    PROGRAM_NAME "malformed packet from %s\n"
 #define VERSION_INVALID     PROGRAM_NAME "invalid version in IP header, expected 4\n"
 #define CHECKSUM_SIZE_ERR	PROGRAM_PREFIX_MESSAGE "Unexpected Checksum size, data is not 2byte aligned\n"
