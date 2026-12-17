@@ -36,6 +36,7 @@ Options:\n\
 #define SOCKET_ERR			PROGRAM_PREFIX_MESSAGE "socket error: %s\n"
 #define SENDTO_ERR			PROGRAM_PREFIX_MESSAGE "sendto error: %s\n"
 #define RECVFROM_ERR		PROGRAM_PREFIX_MESSAGE "recvfrom error: %s\n"
+#define RECVMSG_ERR			PROGRAM_PREFIX_MESSAGE "recvmsg error: %s\n"
 #define SIGACTION_ERR		PROGRAM_PREFIX_MESSAGE "sigaction error: %s\n"
 #define CLOCK_ERR		    PROGRAM_PREFIX_MESSAGE "clock error: %s\n"
 #define POLL_ERROR		    PROGRAM_PREFIX_MESSAGE "poll error: %s\n"
