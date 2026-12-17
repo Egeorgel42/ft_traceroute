@@ -8,6 +8,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/ip_icmp.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,7 +22,6 @@
 #define FIRST_DESTINATION_PORT 33434
 #define UDP_PAYLOAD_SIZE 52
 #define REPLY_TIMEOUT_US 5000000ULL
-#define RETRY_DELAY_NS 1000000L
 #define CONTROL_BUFFER_SIZE 512
 
 typedef enum e_receive_result {
@@ -36,6 +36,7 @@ typedef struct s_traceroute {
     struct sockaddr_in destination;
     uint16_t destination_port;
     uint64_t sent_at_us;
+    bool hop_in_progress;
     int socket_fd;
 } t_traceroute;
 
@@ -53,9 +54,34 @@ static void handle_sigint(int signal_number) {
     g_interrupted = 1;
 }
 
-static uint64_t get_time_us() {
+static void finish_hop_line(t_traceroute *traceroute) {
+    if (!traceroute->hop_in_progress)
+        return;
+    printf("\n");
+    fflush(stdout);
+    traceroute->hop_in_progress = false;
+}
+
+static void cleanup_on_exit(int status, void *argument) {
+    t_traceroute *traceroute = argument;
+
+    (void)status;
+    finish_hop_line(traceroute);
+    if (traceroute->socket_fd != -1) {
+        close(traceroute->socket_fd);
+        traceroute->socket_fd = -1;
+    }
+}
+
+static uint64_t get_time_us(t_traceroute *traceroute) {
     struct timespec now;
-    error_if(clock_gettime(CLOCK_MONOTONIC, &now) == -1, CLOCK_ERR, strerror(errno));
+    int status;
+
+    status = clock_gettime(CLOCK_MONOTONIC, &now);
+    if (status == -1) {
+        finish_hop_line(traceroute);
+        error(CLOCK_ERR, strerror(errno));
+    }
     return (uint64_t)now.tv_sec * 1000000ULL
         + (uint64_t)now.tv_nsec / 1000ULL;
 }
@@ -183,7 +209,7 @@ send_probe(t_traceroute *traceroute, int hop) {
 
     traceroute->destination_port = (uint16_t)(FIRST_DESTINATION_PORT + hop - 1);
     traceroute->destination.sin_port = htons(traceroute->destination_port);
-    traceroute->sent_at_us = get_time_us();
+    traceroute->sent_at_us = get_time_us(traceroute);
     sent = sendto(traceroute->socket_fd, payload, sizeof(payload), 0,
         (struct sockaddr *)&traceroute->destination,
         sizeof(traceroute->destination));
@@ -191,14 +217,21 @@ send_probe(t_traceroute *traceroute, int hop) {
         sent = sendto(traceroute->socket_fd, payload, sizeof(payload), 0,
             (struct sockaddr *)&traceroute->destination,
             sizeof(traceroute->destination));
-    if (g_interrupted)
+    if (g_interrupted) {
         return false;
-    error_if(sent == -1, SENDTO_ERR, strerror(errno));
-    error_if((size_t)sent != sizeof(payload), INCOMPLETE_UDP_ERR);
+    }
+    if (sent == -1) {
+        finish_hop_line(traceroute);
+        error(SENDTO_ERR, strerror(errno));
+    }
+    if ((size_t)sent != sizeof(payload)) {
+        finish_hop_line(traceroute);
+        error(INCOMPLETE_UDP_ERR);
+    }
     return true;
 }
 
-static bool
+static t_receive_result
 receive_response(t_traceroute *traceroute,
                  t_response *response) {
     unsigned char payload[UDP_PAYLOAD_SIZE];
@@ -222,21 +255,32 @@ receive_response(t_traceroute *traceroute,
     while (length == -1 && errno == EINTR && !g_interrupted) {
         length = recvmsg(traceroute->socket_fd, &message, MSG_ERRQUEUE);
     }
-    if (length == -1 && (errno == EAGAIN || errno == EWOULDBLOCK || g_interrupted))
-        return false;
-    error_if(length == -1, RECVMSG_ERR, strerror(errno));
-    return parse_error_message(traceroute, &message, response);
+    if (length == -1 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        return RECEIVE_EMPTY;
+    if (g_interrupted)
+        return RECEIVE_IGNORED;
+    if (length == -1) {
+        finish_hop_line(traceroute);
+        error(RECVMSG_ERR, strerror(errno));
+    }
+    if (parse_error_message(traceroute, &message, response))
+        return RECEIVE_MATCHED;
+    return RECEIVE_IGNORED;
 }
 
 static void
-print_reply(const t_response *response, double elapsed_ms) {
+print_reply(t_traceroute *traceroute, const t_response *response, double elapsed_ms) {
     char responder_ip[INET_ADDRSTRLEN];
+    const char *result;
 
-    error_if(inet_ntop(AF_INET,
+    result = inet_ntop(AF_INET,
                        &response->responder,
                        responder_ip,
-                       sizeof(responder_ip)) == NULL,
-            INET_NTOP_ERR, strerror(errno));
+                       sizeof(responder_ip));
+    if (result == NULL) {
+        finish_hop_line(traceroute);
+        error(INET_NTOP_ERR, strerror(errno));
+    }
     printf(" %s  %.3f ms%s", responder_ip, elapsed_ms, response->annotation);
 }
 
@@ -248,30 +292,36 @@ wait_for_reply(t_traceroute *traceroute, int *reached_destination) {
     while (!g_interrupted)
     {
         t_response response;
+        t_receive_result receive_result;
+        struct pollfd poll_fd;
         uint64_t received_at_us;
+        int poll_result;
+        int timeout_ms;
 
-        t_receive_result receive_result = receive_response(traceroute, &response);
+        received_at_us = get_time_us(traceroute);
+        if (received_at_us >= deadline)
+            break;
+        timeout_ms = (int)((deadline - received_at_us + 999ULL) / 1000ULL);
+        poll_fd.fd = traceroute->socket_fd;
+        poll_fd.events = POLLIN;
+        poll_fd.revents = 0;
+        poll_result = poll(&poll_fd, 1, timeout_ms);
+        if (poll_result == -1 && errno == EINTR)
+            continue;
+        if (poll_result == -1) {
+            finish_hop_line(traceroute);
+            error(POLL_ERROR, strerror(errno));
+        }
+        if (poll_result == 0 || g_interrupted)
+            break;
+        receive_result = receive_response(traceroute, &response);
         if (receive_result == RECEIVE_MATCHED)
         {
-            received_at_us = get_time_us();
-            print_reply(&response, (double)(received_at_us - traceroute->sent_at_us) / 1000.0);
+            received_at_us = get_time_us(traceroute);
+            print_reply(traceroute, &response, (double)(received_at_us - traceroute->sent_at_us) / 1000.0);
             if (response.reached_destination)
                 *reached_destination = 1;
             return true;
-        }
-        received_at_us = get_time_us();
-        if (received_at_us >= deadline)
-            break;
-        if (receive_result == RECEIVE_EMPTY)
-        {
-            struct timespec delay;
-
-            delay.tv_sec = 0;
-            delay.tv_nsec = RETRY_DELAY_NS;
-            while (nanosleep(&delay, &delay) == -1 && errno == EINTR
-                && !g_interrupted) {
-                ;
-            }
         }
     }
     if (!g_interrupted)
@@ -280,7 +330,7 @@ wait_for_reply(t_traceroute *traceroute, int *reached_destination) {
 }
 
 int traceroute_run(const char *host) {
-    t_traceroute traceroute;
+    static t_traceroute traceroute;
     struct sigaction action;
     int reached_destination;
     int result;
@@ -294,6 +344,8 @@ int traceroute_run(const char *host) {
     result = 1;
     running = true;
     g_interrupted = 0;
+    traceroute.hop_in_progress = false;
+    error_if(on_exit(cleanup_on_exit, &traceroute) != 0, ON_EXIT_ERR);
     memset(&action, 0, sizeof(action));
     action.sa_handler = handle_sigint;
     sigemptyset(&action.sa_mask);
@@ -307,30 +359,33 @@ int traceroute_run(const char *host) {
     {
         if (g_interrupted)
             break;
+        traceroute.hop_in_progress = true;
         printf("%2d ", hop);
         fflush(stdout);
-        error_if(setsockopt(traceroute.socket_fd,
-                            IPPROTO_IP,
-                            IP_TTL,
-                            &hop,
-                            sizeof(hop)) == -1,
-                SETSOCKOPT_ERR, "IP_TTL", strerror(errno));
+        int ttl_result = setsockopt(traceroute.socket_fd,
+                                IPPROTO_IP,
+                                IP_TTL,
+                                &hop,
+                                sizeof(hop));
+        if (ttl_result == -1)
+            finish_hop_line(&traceroute);
+        error_if(ttl_result == -1,
+            SETSOCKOPT_ERR, "IP_TTL", strerror(errno));
         running = send_probe(&traceroute, hop)
             && wait_for_reply(&traceroute, &reached_destination);
         if (running)
-        {
-            printf("\n");
-            fflush(stdout);
-        }
+            finish_hop_line(&traceroute);
     }
-    if (g_interrupted)
-    {
-        printf("\n");
+    if (g_interrupted) {
         result = 130;
     }
-    else
+    else {
         result = reached_destination ? 0 : 1;
-    if (traceroute.socket_fd != -1)
+    }
+    finish_hop_line(&traceroute);
+    if (traceroute.socket_fd != -1) {
         close(traceroute.socket_fd);
+        traceroute.socket_fd = -1;
+    }
     return result;
 }

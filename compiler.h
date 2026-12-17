@@ -1,7 +1,6 @@
 #ifndef COMPILER_H
 #define COMPILER_H
-#include "stdbool.h"
-#include "terminal_output.h"
+#include <stdbool.h>
 
 #if defined(__has_builtin)
 	#if __has_builtin(__builtin_expect)
@@ -30,9 +29,5 @@
 #if !defined(COMPILER_UNREACHABLE)
     #define COMPILER_UNREACHABLE() ((void)0)
 #endif
-
-#define ASSERT_UNREACHABLE(format, ...) \
-	libassert(false, format, ##__VA_ARGS__); \
-	COMPILER_UNREACHABLE()
 
 #endif
